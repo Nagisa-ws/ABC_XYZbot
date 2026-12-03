@@ -10,6 +10,11 @@ and obstacle-avoidance missions, with an optional RL + LQR hybrid controller for
 
 ---
 
+
+https://github.com/user-attachments/assets/3f4fd12b-d542-4d6c-87dc-79d4c32e0992
+
+
+
 ## Abstract
 
 This project trains a 6-DoF **Universal Robots UR10e** arm with a custom parallel gripper in the **MuJoCo** physics
