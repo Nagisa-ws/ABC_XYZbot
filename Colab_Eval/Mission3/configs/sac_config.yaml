@@ -1,0 +1,111 @@
+# Mission3/configs/sac_config.yaml
+# Konfigurasi TRAINING Misi 3 (SAC, normalisasi, transfer, ekspor, debug).
+# Jalankan: python train_mission3.py   (tanpa argumen CLI)
+#
+# Nilai hyperparameter SAC di bawah adalah TITIK AWAL yang masuk akal, BELUM ditala dan belum dilatih
+# penuh (lihat README.md, bagian Batasan).
+
+runtime:
+  torch_num_threads: 1
+  device: cpu                    # MLP kecil: CPU umumnya lebih cepat dari GPU
+  progress_print_interval_sec: 15
+
+run:
+  timesteps: 2_000_000
+  n_envs: 4
+  vec_env: auto                  # auto | subproc | dummy
+  seed: 6
+  logdir: checkpoints/mission3/tb_logs
+  ckpt_dir: checkpoints/mission3
+  ckpt_freq: 250_000             # checkpoint periodik (model + VecNormalize; replay buffer TIDAK disimpan)
+  eval_freq: 5_000              # evaluasi deterministik -> best_model
+  eval_episodes: 30              # skenario evaluasi TETAP tiap putaran (eval_seed) -> perbandingan adil
+  eval_seed: 424242
+  log_interval_episodes: 10      # SAC menulis log TensorBoard tiap N episode
+
+sac:
+  buffer_size: 250_000           # PER ENV: 4 env x 250k = 1 juta transisi (~0,5 GB RAM); tabrakan jarang -> buffer besar membantu
+  learning_starts: 10_000        # gradient pertama setelah 10k langkah; data dikumpulkan dgn policy hasil transfer
+  batch_size: 256
+  tau: 0.005
+  gamma: 0.995
+  train_freq: 1
+  # PERBAIKAN: 1 update per langkah vektor (4 env) = update-to-data 0.25. Dengan -1 (UTD 1) critic
+  # overestimate (Q(s,pi) 26 -> 71 sementara success 90% -> 10%) dan actor mengejarnya. Juga ~3x lebih cepat.
+  gradient_steps: 1
+  learning_rate: 1.5e-4
+  lr_schedule: constant          # constant | linear
+  # PERBAIKAN (success Misi 3 runtuh ke 0%): alpha TETAP, bukan otomatis. Entropi policy hasil Misi 2
+  # (log_pi ~10.5 dgn std 0.25) di bawah target -6, sehingga alpha otomatis naik tanpa batas
+  # (0.033 -> 6.8 saat warm-up, ~0.9 setelahnya) dan reward kalah oleh bonus entropi. 0.005 ~ nilai sehat
+  # yang dicapai alpha otomatis di Misi 1-2 (0.006-0.008). Bila ingin otomatis lagi: auto_0.005 + ent_coef_max.
+  ent_coef: 0.005
+  target_entropy: auto           # hanya dipakai bila ent_coef = auto_*
+  ent_coef_max: 0.02             # batas atas alpha otomatis (diabaikan bila ent_coef tetap)
+  actor_mean_reg: 1.0e-3         # regularisasi kecil mean pra-tanh (pengaman terhadap aksi jenuh; bukan penyebab masalah)
+  net_arch: [256, 256]           # actor; sama di SEMUA misi (syarat transfer bobot)
+  qf_net_arch: [256, 256]        # critic Q; sama di SEMUA misi
+  activation_fn: relu            # relu | tanh | elu
+
+normalization:
+  clip_obs: 10.0
+  epsilon: 1.0e-8
+  norm_reward: false
+
+transfer:                        # muat bobot Misi 2 (observasi terpadu -> dimensi sama)
+  enabled: true
+  source_mission: 2
+  source_model: checkpoints/mission2/best_model.zip
+  source_vecnormalize: checkpoints/mission2/best_vecnormalize.pkl
+  zero_new_input_weights: true   # bobot input untuk fitur yang baru aktif di-nol-kan (actor + kedua critic Q)
+  # --- perlindungan fine-tuning (tanpa ini policy hasil transfer bisa runtuh dalam beberapa ribu langkah) ---
+  freeze_obs_rms: true           # statistik normalisasi TIDAK diperbarui (jika diperbarui, input actor bergeser)
+  warm_stats_steps: 8000         # statistik dimensi baru diisi dari rollout nyata misi ini
+  obs_rms_count: 50000.0
+  critic_warmup_steps: 50000     # actor DAN alpha dibekukan, hanya critic Q yang dilatih (critic belum mengenal rintangan/reward baru)
+  log_std_init: -1.4             # head log_std diganti konstan: std aksi (pra-tanh) 0.25 seragam -> ruang eksplorasi untuk menghindar
+  copy_ent_coef: false           # alpha dimulai dari sac.ent_coef, bukan dari Misi 2
+  # jangkar actor setelah warm-up: actor ditarik ke aksi policy Misi 2, kekuatan meluruh linear dari
+  # coef ke floor. 0.4 = kekuatan bawaan TD3+BC. Floor > 0: jangkar yang habis total membuat actor mengejar
+  # galat critic (terukur: eval 90% -> 10% tepat saat jangkar = 0). Dengan floor 0.1 policy mulai menyimpang
+  # saat bobot < ~0.15; selama bobot >= 0.2 training stabil.
+  actor_anchor_coef: 0.4
+  actor_anchor_steps: 150000
+  actor_anchor_floor: 0.2
+
+# ─── Kurikulum kesulitan (Misi 3) ───
+#   obstacle_margin : koridor aman di sekitar garis T1->T2 (rintangan lebih dekat dari ini dipangkas).
+#                     Di fase B policy berada di garis (cross-track ~2.5 cm) sehingga penghindaran DAPAT dipelajari.
+#   approach_margin : koridor aman di sekitar jalur home->T1. Jalur alami policy (hasil Misi 1-2) melengkung
+#                     dan menyimpang hingga 10-20 cm dari jalur referensi mana pun, dan tidak dapat diamati
+#                     dari observasi; margin < 15 cm = tabrakan fase A yang tak terhindarkan (terukur pada versi PPO).
+#   reach_r_max/z_max: batas radius & tinggi T1. Policy Misi 1-2 versi PPO hanya pernah menyelesaikan reaching di
+#                     r 0.35-0.48 m, z 0.43-0.63 m; T1 jauh di luar itu membuat policy berhenti 2-5 cm dari T1.
+# Naik 1 level bila success rate di level aktif >= advance_success_rate. Level terakhir = tugas penuh.
+curriculum:
+  enabled: true
+  advance_success_rate: 0.80
+  check_every_n_episodes: 50
+  window_episodes: 100
+  warmup_episodes: 100
+  levels:
+    - {obstacle_margin: 0.12, approach_margin: 0.20, reach_r_max: 0.52, reach_z_max: 0.72}
+    - {obstacle_margin: 0.08, approach_margin: 0.20, reach_r_max: 0.60, reach_z_max: 0.80}
+    - {obstacle_margin: 0.05, approach_margin: 0.20, reach_r_max: 0.70, reach_z_max: 0.88}
+    - {obstacle_margin: 0.03, approach_margin: 0.15}
+
+export:
+  onnx_dir: models               # folder bersama semua misi
+  name_prefix: onnx_mission3     # -> models/onnx_mission3_v1.onnx, _v2, ...
+  source: best                   # best | final
+  verify_tolerance: 1.0e-4
+
+debug:
+  enabled: true
+  output_dir: checkpoints/mission3/debug
+  run_sanity_check_before_training: true
+  sanity_n_ik_targets: 20
+  sanity_n_resets: 10
+  sanity_n_scripted_episodes: 10
+  replay_episodes: 3
+  robustness_episodes: 20
